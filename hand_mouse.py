@@ -3,16 +3,16 @@
 hand_mouse.py - control the mouse with one hand; the hand is drawn over your desktop.
 
 GESTURES
-  Move          Index finger open, others closed. The fingertip is the cursor.
-  Left click    Tap thumb and index fingertips together (a quick pinch). It clicks on contact.
+  Move          Index finger only, or open hand. The index fingertip is the cursor.
+  Left click    Pinch thumb + index and let go. Other fingers may be open or folded.
+  Drag          Keep pinching and move your hand; let go to drop (windows, files, text).
   Double click  Two quick index pinches.
-  Right click   Tap thumb and middle fingertips together, index finger up.
-                One click per pinch: let go before the next one.
-  Scroll        Index + middle open, others closed (thumb does not matter). Move the hand up or down.
+  Right click   Pinch thumb + middle.
+  Scroll        Index + middle up, others folded. Move the hand up or down.
   Swipe         Same two fingers, quick sideways flick = browser back / forward.
-  Zoom          Index + middle + ring open, pinky closed. Move the hand up = zoom in,
+  Zoom          Index + pinky up, middle + ring folded. Move the hand up = zoom in,
                 down = zoom out (sends Ctrl + mouse wheel).
-  Rest          Fist or open hand: nothing happens.
+  Rest          Fist: nothing happens.
 
 The letters I M R P at the top of the screen show which fingers are seen as open
 (Index, Middle, Ring, Pinky). If a gesture does not react, look there first.
@@ -33,7 +33,7 @@ EVERYDAY USE (after ./install.sh): start "Hand Mouse" from the app menu.
   Display          asked once and remembered; change it in the tray or with --choose.
 
 Your own settings go in ~/.config/hand-mouse/settings.json, for example
-  {"TOUCH_GAP": 0.30, "SCROLL_SENSITIVITY": 60}
+  {"TOUCH_GAP": 0.34, "SCROLL_SENSITIVITY": 60}
 so that updating the program never overwrites them.
 Requires an X11 (Xorg) session.
 """
@@ -66,14 +66,13 @@ FINGER_OPEN_REACH = 1.21         # opens above this; lower it if open fingers ar
 FINGER_CLOSED_REACH = 1.15       # closes below this; raise it if closed fingers look open
 
 # --- Pinch clicks: thumb + index = left, thumb + middle = right ---
-# With another finger open, touching fingertips ARE the click (gap / palm length):
-TOUCH_GAP = 0.24                 # touching below this; raise it if pinches are missed
-TOUCH_REOPEN = 0.09              # opening this much ends the click, so small taps work
-# With the other fingers folded a pinch looks like a fist, so there a recogniser decides.
-# A small built-in network, trained on photos of about 200 people's hands, tells a pinch
-# from pointing, a fist or a thumb that only rests on a folded finger.
-PINCH_SURE = 0.75                # certainty (0-1) needed to click; lower = easier, more mistakes
-PINCH_RELEASE = 0.40             # the pinch has ended below this
+TOUCH_GAP = 0.30                 # touching below this (gap / palm length); raise if missed
+TOUCH_REOPEN = 0.10              # opening this much lets go, so small taps work
+# With the other fingers folded a pinch looks a bit like a fist. A small built-in network,
+# trained on photos of about 200 people's hands, tells them apart.
+PINCH_FOLDED_SURE = 0.50         # certainty (0-1) a folded-finger pinch needs; lower = easier
+PINCH_SURE = 0.75                # certainty at which a pinch counts even if the gap looks wider
+PINCH_RELEASE = 0.40             # below this a half-open shape counts as "not pinching"
 PINCH_MAX_GAP = 0.55             # fingertip distance / palm length must be below this
 FIST_REACH = 0.78                # all fingers closed and index folded below this = fist
 PINCH_STEADY = 0.09              # finger must stop bending; a closing fist passes through
@@ -83,6 +82,11 @@ CLICK_COOLDOWN = 0.15            # minimum seconds between clicks
 RIGHT_CLICK_COOLDOWN = 0.70      # minimum seconds between right clicks
 DOUBLE_CLICK_TIME = 0.80         # two pinches within this time...
 DOUBLE_CLICK_DISTANCE = 40       # ...and this many pixels = double click
+
+# --- Drag: keep pinching and move ---
+DRAG_DELAY = 0.30                # a pinch shorter than this never drags
+DRAG_START = 50                  # hand movement (screen pixels) that starts a drag
+DRAG_SPEED = 1.0                 # higher = less hand movement needed while dragging
 
 # --- Scroll / swipe (index + middle) ---
 TWO_FINGER_HOLD = 0.05           # seconds the pose must be held before it scrolls
@@ -96,9 +100,9 @@ SWIPE_RIGHT_KEYS = ("alt", "right")   # browser forward
 SWIPE_LEFT_KEYS = ("alt", "left")     # browser back
 # Workspaces instead: ("ctrl", "alt", "right") / ("ctrl", "alt", "left")
 
-# --- Zoom (index + middle + ring) ---
+# --- Zoom (index + pinky) ---
 ZOOM_HOLD = 0.12                 # seconds the pose must be held before it zooms
-ZOOM_SENSITIVITY = 20.0          # zoom steps per full camera height; negative = reversed
+ZOOM_SENSITIVITY = 25.0          # zoom steps per full camera height; negative = reversed
 
 # --- Overlay ---
 OVERLAY_ENABLED = True           # False = no drawing, cursor control only
@@ -177,7 +181,7 @@ FINGERS = {"index": (6, 8), "middle": (10, 12), "ring": (14, 16), "pinky": (18, 
 THUMB_TIP = 4
 TIP_IDS = {4, 8, 12, 16, 20}
 WRIST, INDEX_MCP, INDEX_TIP, MIDDLE_MCP, MIDDLE_TIP = 0, 5, 8, 9, 12
-RING_MCP = 13
+PINKY_MCP = 17
 BONES = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9),
          (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), (15, 16),
          (13, 17), (0, 17), (17, 18), (18, 19), (19, 20)]
@@ -204,7 +208,7 @@ def pinch_gap(lm, tip):
 
 
 class Pinch:
-    """Fires once per pinch, on the second frame in which it is seen."""
+    """Watches one thumb pinch. update() returns "down", "up" or None."""
 
     def __init__(self):
         self.armed = False       # True once the hand was seen without this pinch
@@ -212,39 +216,46 @@ class Pinch:
         self.last = None         # finger reach in the previous pinching frame
         self.down = False
         self.least = 9.0         # smallest gap during this pinch
+        self.open_frames = 0
 
-    def update(self, sure, gap, reach, others_open, nearest):
+    def update(self, sure, gap, reach, others_open, nearest, patience=2):
         """sure: recogniser certainty; nearest: this fingertip is the one nearest the thumb."""
         if gap > PINCH_MAX_GAP or sure < PINCH_RELEASE:
             self.apart = True
+        close = gap < TOUCH_GAP and nearest
         looks_like = sure > PINCH_SURE and gap < PINCH_MAX_GAP
         if others_open:
             # Contact counts by itself. A pinch that is only recognised by its look needs
             # wide-open fingers first, or half-open fingers between taps would click again.
-            touching = (gap < TOUCH_GAP and nearest and reach > FIST_REACH
+            touching = (close and (reach > FIST_REACH or sure > PINCH_FOLDED_SURE)
                         or looks_like and self.apart)
         else:
-            touching = looks_like
+            touching = close and sure > PINCH_FOLDED_SURE or looks_like
 
         if self.down:
             self.least = min(self.least, gap)
-            if gap > max(self.least + TOUCH_REOPEN, TOUCH_GAP) or (
-                    not others_open and sure < PINCH_RELEASE):
-                self.armed, self.last, self.down = True, None, False
-            return False
+            opened = gap > max(self.least + TOUCH_REOPEN, TOUCH_GAP) or (
+                not others_open and reach < FIST_REACH and sure < PINCH_RELEASE)
+            # Several frames in a row, so one badly tracked frame does not drop a drag.
+            self.open_frames = self.open_frames + 1 if opened else 0
+            if self.open_frames < patience:
+                return None
+            self.armed, self.last, self.down = True, None, False
+            return "up"
         if not touching:
             self.last = None
             if gap > TOUCH_GAP or sure < PINCH_RELEASE:
                 self.armed = True
-            return False
+            return None
         if not self.armed:
-            return False
+            return None
         steady = self.last is not None and abs(reach - self.last) < PINCH_STEADY
         self.last = reach
-        if steady:
-            self.armed, self.last, self.down, self.least = False, None, True, gap
-            self.apart = False
-        return steady
+        if not steady:
+            return None
+        self.armed, self.last, self.down, self.least = False, None, True, gap
+        self.apart, self.open_frames = False, 0
+        return "down"
 
 
 def cam_to_screen(nx, ny, d):
@@ -362,9 +373,26 @@ class GestureEngine:
         self.disp, self.mouse = disp, mouse
         self.last_click = self.last_right = self.last_swipe = -1e9
         self.last_click_at = (0, 0)
+        self.held = False            # True while we hold the left mouse button down
         self.reset()
 
+    def release(self):
+        """Never leave the mouse button stuck down."""
+        if not self.held:
+            return
+        self.held = self.dragging = False
+        safe = getattr(self.mouse, "FAILSAFE", None)
+        if safe is not None:
+            self.mouse.FAILSAFE = False      # letting go must work in the corner too
+        try:
+            self.mouse.mouseUp()
+        finally:
+            if safe is not None:
+                self.mouse.FAILSAFE = safe
+
     def reset(self):
+        self.release()
+        self.dragging = False
         self.open = dict.fromkeys(FINGERS, False)
         self.cursor = None
         self.trail = deque()         # (time, x, y) recent cursor positions
@@ -411,10 +439,12 @@ class GestureEngine:
 
         if pose != ("index", "middle"):
             self.end_scroll()
-        if pose != ("index", "middle", "ring"):
+        if pose != ("index", "pinky"):
             self.zoom_from, self.zoom_acc = None, 0.0
 
         clicked = self.pinches(lm, reach, now)
+        if self.held:
+            return clicked or self.drag(lm, now)
         if clicked:
             return clicked
         if self.left.down or self.right.down:
@@ -424,12 +454,12 @@ class GestureEngine:
 
         if unclear:
             return "..."
-        if pose == ("index",):
+        if pose == ("index",) or len(pose) == 4:
             return self.point(lm, now)
         self.stop_pointing()
         if pose == ("index", "middle"):
             return self.two_fingers(lm, held, now)
-        if pose == ("index", "middle", "ring"):
+        if pose == ("index", "pinky"):
             return self.zoom(lm, held)
         return "REST"
 
@@ -441,35 +471,77 @@ class GestureEngine:
         gap_i, gap_m = pinch_gap(lm, INDEX_TIP), pinch_gap(lm, MIDDLE_TIP)
         ring_pinky = self.open["ring"] or self.open["pinky"]
         left = self.left.update(sure_i, gap_i, reach["index"],
-                                ring_pinky or self.open["middle"], gap_i <= gap_m)
-        right = self.right.update(sure_m, gap_m, reach["middle"], ring_pinky, gap_m < gap_i)
-        if self.left.down and not left or self.right.down and not right:
-            return None              # one click per pinch, never both buttons
-        if not (left or right) or now - self.last_click < CLICK_COOLDOWN:
+                                ring_pinky or self.open["middle"], gap_i <= gap_m,
+                                patience=3 if self.dragging else 2)
+        if left == "up" and self.held:
+            dragged = self.dragging
+            self.release()
+            return "DROP" if dragged else "RELEASE"
+        # In the zoom pose the thumb rests on the folded middle finger: not a right click.
+        zooming = (self.open["index"] and self.open["pinky"]
+                   and not self.open["middle"] and not self.open["ring"])
+        # Right click always needs the recogniser: a finger passing the thumb on its way
+        # to a fist or a point must not open a menu.
+        right = None if zooming else self.right.update(sure_m, gap_m, reach["middle"],
+                                                       False, gap_m < gap_i)
+        if self.held or now - self.last_click < CLICK_COOLDOWN:
             return None
-        if not self.frozen:
-            self.rewind(now)
-        if left:
-            return self.left_click(now)
-        if now - self.last_right < RIGHT_CLICK_COOLDOWN:
-            return None
-        self.last_right = now
-        self.mouse.click(button="right")
-        return "RIGHT CLICK"
+        if left == "down" and not self.right.down:
+            if not self.frozen:
+                self.rewind(now)
+            return self.left_down(lm, now)
+        if right == "down" and not self.left.down:
+            if now - self.last_right < RIGHT_CLICK_COOLDOWN:
+                return None
+            if not self.frozen:
+                self.rewind(now)
+            self.last_right = now
+            self.mouse.click(button="right")
+            return "RIGHT CLICK"
+        return None
 
-    def left_click(self, now):
+    def left_down(self, lm, now):
         gap, self.last_click = now - self.last_click, now
-        here = self.cursor or self.last_click_at
+        here = self.cursor or self.mouse_position()
         near = math.dist(here, self.last_click_at) <= DOUBLE_CLICK_DISTANCE
         self.last_click_at = here
+        name = "LEFT CLICK"
         if gap <= DOUBLE_CLICK_TIME and near:
             # Desktops only join clicks less than about 0.4 s apart. If the pinches were
-            # slower than that, send a complete double click instead.
-            self.mouse.click(clicks=1 if gap < 0.35 else 2)
+            # slower than that, add the first click again right before this one.
+            if gap >= 0.35:
+                self.mouse.click()
             self.last_click = now - DOUBLE_CLICK_TIME    # a third pinch starts afresh
-            return "DOUBLE CLICK"
-        self.mouse.click()
-        return "LEFT CLICK"
+            name = "DOUBLE CLICK"
+        self.mouse.mouseDown()
+        self.held, self.dragging = True, False
+        self.cursor = here
+        self.down_at, self.down_cursor, self.down_hand = now, here, self.knuckle(lm)
+        return name
+
+    def mouse_position(self):
+        where = getattr(self.mouse, "position", None)
+        return tuple(where()) if where else self.last_click_at
+
+    def knuckle(self, lm):
+        """The index knuckle in screen pixels. It stays put while the fingers move."""
+        d = self.disp
+        return (lm[INDEX_MCP].x / (1.0 - MARGIN_LEFT - MARGIN_RIGHT) * d.width,
+                lm[INDEX_MCP].y / (1.0 - MARGIN_TOP - MARGIN_BOTTOM) * d.height)
+
+    def drag(self, lm, now):
+        hand = self.knuckle(lm)
+        if not self.dragging:
+            if now - self.down_at < DRAG_DELAY or math.dist(hand, self.down_hand) < DRAG_START:
+                return "PINCH"
+            self.dragging, self.down_hand = True, hand     # start from here: no jump
+        d = self.disp
+        tx = clamp(self.down_cursor[0] + (hand[0] - self.down_hand[0]) * DRAG_SPEED,
+                   d.x + 1, d.x + d.width - 2)
+        ty = clamp(self.down_cursor[1] + (hand[1] - self.down_hand[1]) * DRAG_SPEED,
+                   d.y + 1, d.y + d.height - 2)
+        self.smooth_to(tx, ty)
+        return "DRAG"
 
     # ---- index finger: move ------------------------------------------------
     def stop_pointing(self):
@@ -489,6 +561,13 @@ class GestureEngine:
         self.frozen = False
 
         tx, ty = cam_to_screen(lm[INDEX_TIP].x, lm[INDEX_TIP].y, self.disp)
+        self.smooth_to(tx, ty)
+        self.trail.append((now, *self.cursor))
+        while now - self.trail[0][0] > 0.5:
+            self.trail.popleft()
+        return "MOVE"
+
+    def smooth_to(self, tx, ty):
         if self.cursor is None:
             self.cursor = (tx, ty)
         else:
@@ -497,10 +576,6 @@ class GestureEngine:
             alpha = SMOOTH_SLOW + (SMOOTH_FAST - SMOOTH_SLOW) * k
             self.cursor = (x + alpha * (tx - x), y + alpha * (ty - y))
         self.mouse.moveTo(round(self.cursor[0]), round(self.cursor[1]))
-        self.trail.append((now, *self.cursor))
-        while now - self.trail[0][0] > 0.5:
-            self.trail.popleft()
-        return "MOVE"
 
     def rewind(self, now):
         """Undo the small cursor drift caused by the fingers starting to move."""
@@ -547,11 +622,11 @@ class GestureEngine:
             self.scroll_acc -= steps
         return "SCROLL"
 
-    # ---- index + middle + ring: zoom ---------------------------------------
+    # ---- index + pinky: zoom -----------------------------------------------
     def zoom(self, lm, held):
         if held < ZOOM_HOLD:
             return "ZOOM..."
-        y = (lm[INDEX_MCP].y + lm[MIDDLE_MCP].y + lm[RING_MCP].y) / 3
+        y = (lm[INDEX_MCP].y + lm[PINKY_MCP].y) / 2
         if self.zoom_from is None:
             self.zoom_from = y
         self.zoom_acc += (self.zoom_from - y) * ZOOM_SENSITIVITY     # hand up = zoom in
@@ -693,6 +768,7 @@ class Tracker(threading.Thread):
     def loop(self):
         engine = GestureEngine(self.disp, pyautogui)
         painter = HandPainter(self.disp)
+        self.engine = engine
         fps, prev, lost_since = 0.0, time.perf_counter(), None
         label, label_until = "", 0.0
         calibration = Calibration() if "--calibrate" in sys.argv else None
@@ -703,6 +779,8 @@ class Tracker(threading.Thread):
             while self.running:
                 frame = self.camera.latest()
                 if frame is None:
+                    if time.perf_counter() - prev > 0.5:     # camera stalled
+                        engine.release()
                     continue
                 if self.paused:
                     engine.reset()
@@ -738,7 +816,7 @@ class Tracker(threading.Thread):
                 if not result.multi_hand_landmarks:
                     # Ignore very short dropouts, so they do not cancel a click or scroll.
                     lost_since = lost_since or now
-                    if now - lost_since > 0.15:
+                    if now - lost_since > (0.35 if engine.held else 0.15):
                         engine.reset()
                         painter.reset()
                         self.state = (None, "NO HAND", fps)
@@ -754,8 +832,8 @@ class Tracker(threading.Thread):
                 if self.log:
                     self.log.write(f"{now:.4f},{gesture},{engine.fingers()}," + ",".join(
                         f"{v:.4f}" for p in lm for v in (p.x, p.y, p.z)) + "\n")
-                pts = painter.points(lm, engine.cursor, gesture == "MOVE")
-                if any(w in gesture for w in ("CLICK", "SWIPE", "ZOOM IN", "ZOOM OUT")):
+                pts = painter.points(lm, engine.cursor, gesture in ("MOVE", "DRAG"))
+                if any(w in gesture for w in ("CLICK", "DROP", "SWIPE", "ZOOM IN", "ZOOM OUT")):
                     label, label_until = gesture, now + 0.4      # keep it readable
                 shown = label if now < label_until else gesture
                 self.state = (pts, f"{engine.fingers()}   {shown}", fps)
@@ -1036,6 +1114,8 @@ def main():
     finally:
         tracker.running = False
         tracker.join(2)
+        if getattr(tracker, "engine", None):
+            tracker.engine.release()
         camera.running = False
         camera.join(2)
         if tracker.log:

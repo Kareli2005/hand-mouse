@@ -7,8 +7,9 @@ cd "$dir"
 if [ ! -x venv/bin/python ]; then
     # mediapipe 0.10.15 needs Python 3.9 - 3.12
     python=""
-    for c in "${PYTHON:-}" python3.11 python3.12 python3.10 python3 /usr/bin/python3 \
-             "$HOME"/.pyenv/versions/3.1[012]*/bin/python; do
+    # 3.11 first: the overlay crashed (segfault) on Zorin with the system's Python 3.10.
+    for c in "${PYTHON:-}" python3.11 "$HOME"/.pyenv/versions/3.11*/bin/python \
+             python3.12 python3.10 python3 /usr/bin/python3; do
         if [ -n "$c" ] && "$c" -c 'import sys, venv, ensurepip; sys.exit(not (3, 9) <= sys.version_info[:2] <= (3, 12))' >/dev/null 2>&1; then
             python="$c"
             break

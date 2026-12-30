@@ -26,20 +26,21 @@ For a keyboard shortcut: Settings > Keyboard > Custom Shortcuts, command
 
 | Gesture | How |
 |---|---|
-| Move | index finger only |
-| Left click | tap thumb and index fingertips |
-| Double click | two quick index taps |
-| Right click | tap thumb and middle fingertips |
+| Move | index finger only, or open hand |
+| Left click | pinch thumb + index and let go (other fingers open or folded) |
+| Drag | keep pinching, move your hand, let go to drop |
+| Double click | two quick pinches |
+| Right click | pinch thumb + middle |
 | Scroll | index + middle, move up or down (like a phone) |
 | Back / forward | index + middle, quick sideways flick |
-| Zoom | index + middle + ring, move up or down |
-| Rest | fist or open hand |
+| Zoom | index + pinky (horns), move up = in, down = out |
+| Rest | fist |
 
 ## Settings
 
 Put your changes in `~/.config/hand-mouse/settings.json`, then quit and start again:
 
-    {"TOUCH_GAP": 0.30, "SCROLL_SENSITIVITY": 60}
+    {"TOUCH_GAP": 0.34, "SCROLL_SENSITIVITY": 60}
 
 All names are listed at the top of `hand_mouse.py`. `TOUCH_GAP`: raise it if taps are
 missed, lower it if it clicks too early.
