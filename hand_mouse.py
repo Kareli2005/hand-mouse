@@ -25,7 +25,16 @@ Repeat it whenever you like; delete the file to go back to the built-in settings
 If it misbehaves:  python hand_mouse.py --record
 saves the hand points (numbers only, no pictures) to hand_log.csv for troubleshooting.
 
-QUIT: Ctrl+C in the terminal, or push the real mouse into the top-left corner.
+EVERYDAY USE (after ./install.sh): start "Hand Mouse" from the app menu.
+  Pause / resume   tray icon, or start "Hand Mouse" again, or push the real mouse into
+                   the top-left corner (pause only). `run.sh --toggle` does the same,
+                   so you can bind it to a keyboard shortcut.
+  Quit             tray icon > Quit, or Ctrl+C in the terminal.
+  Display          asked once and remembered; change it in the tray or with --choose.
+
+Your own settings go in ~/.config/hand-mouse/settings.json, for example
+  {"TOUCH_GAP": 0.30, "SCROLL_SENSITIVITY": 60}
+so that updating the program never overwrites them.
 Requires an X11 (Xorg) session.
 """
 
@@ -103,7 +112,10 @@ MIN_TRACKING_CONF = 0.5
 
 import base64
 import faulthandler
+import fcntl
+import json
 import math
+import os
 import signal
 import sys
 import threading
@@ -112,14 +124,50 @@ from collections import deque, namedtuple
 from pathlib import Path
 
 import cv2
+# Some OpenCV builds point Qt at their own plugins, which crashes the overlay.
+os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
+os.environ.pop("QT_QPA_FONTDIR", None)
 import mediapipe as mp
 import numpy as np
+# Unused helper of pyautogui that exits the whole program if tkinter is missing.
+sys.modules.setdefault("mouseinfo", None)
 import pyautogui
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 faulthandler.enable()            # if native code crashes, print the exact line
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "hand-mouse"
+SETTINGS = CONFIG_DIR / "settings.json"      # your overrides of the values above
+STATE = CONFIG_DIR / "state.json"            # what the program remembers (display)
+LOCK = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"hand-mouse-{os.getuid()}.lock"
+
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f"Ignoring {path}: {e}", flush=True)
+        return {}
+
+
+def load_settings():
+    """Apply settings.json on top of the CONFIGURATION block."""
+    for name, value in read_json(SETTINGS).items():
+        old = globals().get(name)
+        number = isinstance(old, (int, float)) and not isinstance(old, bool)
+        fits = (name.isupper() and old is not None and
+                (isinstance(value, (int, float)) and not isinstance(value, bool) if number
+                 else isinstance(value, list) if isinstance(old, tuple)
+                 else type(value) is type(old)))
+        if fits:
+            globals()[name] = value
+        else:
+            print(f"Ignoring unknown or wrong setting: {name}", flush=True)
 
 Display = namedtuple("Display", "x y width height name primary")
 Point = namedtuple("Point", "x y z")
@@ -599,7 +647,7 @@ class Camera(threading.Thread):
         self.cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not self.cap.isOpened():
-            sys.exit(f"Cannot open camera {CAMERA_INDEX}. Run: v4l2-ctl --list-devices")
+            raise RuntimeError(f"Cannot open camera {CAMERA_INDEX}. Is another program using it?")
         self.cond = threading.Condition()
         self.frame = None
         self.running = True
@@ -631,14 +679,14 @@ class Tracker(threading.Thread):
         self.disp, self.camera = disp, camera
         self.running = True
         self.error = None
-        self.log = open("hand_log.csv", "w") if "--record" in sys.argv else None
+        self.log = (open(Path(__file__).resolve().with_name("hand_log.csv"), "w")
+                    if "--record" in sys.argv else None)
+        self.paused = False
         self.state = (None, "STARTING", 0.0)     # hand points, gesture, FPS
 
     def run(self):
         try:
             self.loop()
-        except pyautogui.FailSafeException:
-            self.error = "FAILSAFE: the mouse hit the screen corner."
         except Exception as e:
             self.error = f"Tracking stopped: {type(e).__name__}: {e}"
 
@@ -656,6 +704,16 @@ class Tracker(threading.Thread):
                 frame = self.camera.latest()
                 if frame is None:
                     continue
+                if self.paused:
+                    engine.reset()
+                    painter.reset()
+                    if self.state[1] != "PAUSED":
+                        self.state = (None, "PAUSED", 0.0)
+                    continue
+                if self.disp != engine.disp:            # display changed from the tray
+                    engine.disp = painter.disp = self.disp
+                    engine.reset()
+                    painter.reset()
                 now = time.perf_counter()
                 fps += 0.1 * (1.0 / max(now - prev, 1e-6) - fps)
                 prev = now
@@ -687,7 +745,12 @@ class Tracker(threading.Thread):
                     continue
                 lost_since = None
                 lm = result.multi_hand_landmarks[0].landmark
-                gesture = engine.update(lm, now)
+                try:
+                    gesture = engine.update(lm, now)
+                except pyautogui.FailSafeException:     # real mouse in the corner
+                    self.paused = True
+                    print("Paused: the mouse is in the top-left corner.", flush=True)
+                    continue
                 if self.log:
                     self.log.write(f"{now:.4f},{gesture},{engine.fingers()}," + ",".join(
                         f"{v:.4f}" for p in lm for v in (p.x, p.y, p.z)) + "\n")
@@ -713,6 +776,12 @@ class Overlay(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
         self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
         self.setGeometry(disp.x, disp.y, disp.width, disp.height)
+
+    def move_to(self, disp):
+        self.disp = disp
+        self.pts, self.dirty = None, QtCore.QRect()
+        self.setGeometry(disp.x, disp.y, disp.width, disp.height)
+        self.update()
 
     def set_state(self, pts, status):
         # Desktop -> window coordinates, using where the window really is.
@@ -756,7 +825,7 @@ class Overlay(QtWidgets.QWidget):
         p.end()
 
 
-def choose_display():
+def list_displays():
     displays = []
     try:
         from screeninfo import get_monitors
@@ -766,23 +835,117 @@ def choose_display():
         print(f"Could not list displays ({e}); using the whole desktop.")
     if not displays:
         w, h = pyautogui.size()
-        return Display(0, 0, w, h, "desktop", True)
-    print("\nDisplays found:")
-    for i, d in enumerate(displays):
-        print(f"  [{i}] {d.width}x{d.height} at +{d.x}+{d.y}  {d.name}{' (primary)' if d.primary else ''}")
+        displays = [Display(0, 0, w, h, "desktop", True)]
+    return displays
+
+
+def remember_display(d):
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps({"display": d.name}))
+    except OSError as e:
+        print(f"Could not save the display choice: {e}")
+
+
+def choose_display(displays, ask_again=False):
+    """The remembered display, else ask in the terminal, else the primary one."""
     if len(displays) == 1:
         return displays[0]
     default = next((i for i, d in enumerate(displays) if d.primary), 0)
+    saved = read_json(STATE).get("display")
+    if not ask_again:
+        for d in displays:
+            if d.name == saved:
+                return d
+    if not (sys.stdin and sys.stdin.isatty()):
+        return displays[default]     # started from the app menu: change it in the tray
+    print("\nDisplays found:")
+    for i, d in enumerate(displays):
+        print(f"  [{i}] {d.width}x{d.height} at +{d.x}+{d.y}  {d.name}{' (primary)' if d.primary else ''}")
     while True:
         try:
             answer = input(f"Which display should the hand control? [{default}]: ").strip()
         except EOFError:
             answer = ""
         if not answer:
-            return displays[default]
+            answer = str(default)
         if answer.isdigit() and int(answer) < len(displays):
+            remember_display(displays[int(answer)])
             return displays[int(answer)]
         print("Please enter one of the numbers listed.")
+
+
+def single_instance():
+    """Returns the lock file, or None if Hand Mouse already runs (it is then toggled)."""
+    lock = open(LOCK, "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.seek(0)
+        pid = lock.read().strip()
+        if pid.isdigit():
+            os.kill(int(pid), signal.SIGUSR1)
+            print("Hand Mouse is already running: toggled pause.")
+        lock.close()
+        return None
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)     # a second start during startup
+    lock.seek(0)
+    lock.truncate()
+    lock.write(str(os.getpid()))
+    lock.flush()
+    return lock
+
+
+def tray_icon(paused):
+    """A small hand-coloured dot: green = working, grey = paused."""
+    pix = QtGui.QPixmap(64, 64)
+    pix.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pix)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 160), 4))
+    p.setBrush(QtGui.QColor(150, 150, 150) if paused else QtGui.QColor(40, 200, 90))
+    p.drawEllipse(6, 6, 52, 52)
+    p.setPen(QtGui.QColor(255, 255, 255))
+    p.setFont(QtGui.QFont("Sans", 24, QtGui.QFont.Bold))
+    p.drawText(pix.rect(), QtCore.Qt.AlignCenter, "II" if paused else "H")
+    p.end()
+    return QtGui.QIcon(pix)
+
+
+def make_tray(app, displays, tracker, overlay, toggle):
+    tray = QtWidgets.QSystemTrayIcon(tray_icon(False), app)
+    menu = QtWidgets.QMenu()
+    pause = menu.addAction("Pause")
+    pause.triggered.connect(lambda _=False: toggle())
+    if len(displays) > 1:
+        sub = menu.addMenu("Display")
+        group = QtWidgets.QActionGroup(sub)
+
+        def pick(d):
+            tracker.disp = d
+            remember_display(d)
+            if overlay is not None:
+                overlay.move_to(d)
+
+        for d in displays:
+            action = group.addAction(f"{d.name}  {d.width}x{d.height}")
+            action.setCheckable(True)
+            action.setChecked(d == tracker.disp)
+            action.triggered.connect(lambda _=False, d=d: pick(d))
+            sub.addAction(action)
+    menu.addAction("Quit").triggered.connect(lambda _=False: app.quit())
+    tray.setContextMenu(menu)
+    tray.menu, tray.pause_action = menu, pause      # keep them alive
+    tray.show()
+    return tray
+
+
+def fail(message):
+    """Show a fatal error even when started from the app menu (no terminal)."""
+    print(message, flush=True)
+    if not (sys.stdout and sys.stdout.isatty()) and QtWidgets.QApplication.instance():
+        QtWidgets.QMessageBox.critical(None, "Hand Mouse", message)
+    sys.exit(1)
 
 
 PROFILE = Path(__file__).resolve().with_name("hand_profile.npz")
@@ -796,7 +959,7 @@ def use_profile():
             NET = personalize(BUILT_IN_NET, f["shapes"], f["labels"])
         print("Using your calibrated hand profile.", flush=True)
     except FileNotFoundError:
-        print("No hand profile yet. For better clicks run: python hand_mouse.py --calibrate", flush=True)
+        print("Using built-in hand settings (optional: --calibrate).", flush=True)
     except Exception as e:
         print(f"Could not use {PROFILE.name} ({e}); using built-in settings.", flush=True)
 
@@ -804,11 +967,20 @@ def use_profile():
 def main():
     if not hasattr(mp, "solutions"):
         sys.exit("This mediapipe version is too new. Run: pip install mediapipe==0.10.15")
-    disp = choose_display()
+    lock = single_instance()
+    if lock is None:
+        return
+    if "--toggle" in sys.argv:
+        print("Hand Mouse was not running; starting it.")
+    load_settings()
+    displays = list_displays()
+    disp = choose_display(displays, "--choose" in sys.argv)
     print(f"\nUsing {disp.name} ({disp.width}x{disp.height} at +{disp.x}+{disp.y})")
 
     app = QtWidgets.QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
     signal.signal(signal.SIGINT, lambda *_: app.quit())
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
 
     overlay = None
     if OVERLAY_ENABLED:
@@ -819,18 +991,36 @@ def main():
 
     if "--calibrate" not in sys.argv:
         use_profile()
-    camera = Camera()
+    try:
+        camera = Camera()
+    except RuntimeError as e:
+        fail(str(e))
     tracker = Tracker(disp, camera)
     camera.start()
     tracker.start()
+    tray = None
+
+    def toggle():
+        tracker.paused = not tracker.paused
+
+    signal.signal(signal.SIGUSR1, lambda *_: toggle())
+    if QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+        tray = make_tray(app, displays, tracker, overlay, toggle)
+    else:
+        print("No system tray found: use `run.sh --toggle` to pause.")
     print("Running. Press Ctrl+C here to quit.", flush=True)
+    shown_paused = [False]
 
     last = [None]
 
     def refresh():
+        if tray is not None and tracker.paused != shown_paused[0]:
+            shown_paused[0] = tracker.paused
+            tray.setIcon(tray_icon(tracker.paused))
+            tray.pause_action.setText("Resume" if tracker.paused else "Pause")
         if tracker.error:
-            print(tracker.error)
-            app.quit()
+            timer.stop()
+            app.exit(1)
         elif overlay is not None and tracker.state is not last[0]:
             last[0] = tracker.state
             pts, gesture, fps = last[0]
@@ -840,8 +1030,9 @@ def main():
     timer.setTimerType(QtCore.Qt.PreciseTimer)
     timer.timeout.connect(refresh)
     timer.start(12)
+    code = 1
     try:
-        app.exec_()
+        code = app.exec_()
     finally:
         tracker.running = False
         tracker.join(2)
@@ -851,6 +1042,8 @@ def main():
             tracker.log.close()
             print("Saved hand_log.csv")
         print("Stopped.")
+    if code and tracker.error:
+        fail(tracker.error)
 
 
 if __name__ == "__main__":

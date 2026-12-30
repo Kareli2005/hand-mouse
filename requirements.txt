@@ -1,0 +1,7 @@
+mediapipe==0.10.15
+opencv-python-headless<4.11
+numpy<2
+pyautogui
+python-xlib
+PyQt5
+screeninfo
