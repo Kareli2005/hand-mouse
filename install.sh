@@ -20,6 +20,11 @@ fi
 venv/bin/python -m pip install --upgrade pip
 venv/bin/python -m pip install -r requirements.txt
 
+# mediapipe also pulls in a desktop OpenCV that ships its own copy of Qt. Two copies of Qt
+# in one program crash the overlay, so keep only the headless OpenCV.
+venv/bin/python -m pip uninstall -y opencv-python opencv-contrib-python
+venv/bin/python -m pip install --force-reinstall --no-deps "$(grep '^opencv-python-headless' requirements.txt)"
+
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$apps"
 cat > "$apps/hand-mouse.desktop" <<DESKTOP
