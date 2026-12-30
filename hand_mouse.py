@@ -108,7 +108,9 @@ ZOOM_SENSITIVITY = 25.0          # zoom steps per full camera height; negative =
 OVERLAY_ENABLED = True           # False = no drawing, cursor control only
 OVERLAY_BYPASS_WM = True         # covers the whole display incl. panels; False if it crashes
 OVERLAY_SHOW_STATUS = True
-HAND_SIZE = 130                  # drawn palm length in pixels
+HAND_SIZE = 130                  # drawn palm length (pixels) at normal distance
+HAND_DEPTH = 1.4                 # near = bigger, far = smaller; 0 = always the same size
+HAND_NORMAL_PALM = 100           # your palm length in the camera picture at normal distance
 
 MIN_DETECTION_CONF = 0.6
 MIN_TRACKING_CONF = 0.5
@@ -692,9 +694,12 @@ class HandPainter:
 
     def points(self, lm, cursor, pointing):
         px = [(p.x * FRAME_W, p.y * FRAME_H) for p in lm]
-        palm = math.dist(px[WRIST], px[MIDDLE_MCP]) or 1.0
+        # Depth included, so that tilting the hand does not look like moving it away.
+        palm = math.dist(*[(lm[i].x * FRAME_W, lm[i].y * FRAME_H, lm[i].z * FRAME_W)
+                           for i in (WRIST, MIDDLE_MCP)]) or 1.0
         self.palm = palm if self.palm is None else self.palm + 0.2 * (palm - self.palm)
-        s = HAND_SIZE / self.palm
+        size = HAND_SIZE * clamp((self.palm / HAND_NORMAL_PALM) ** HAND_DEPTH, 0.4, 2.5)
+        s = size / self.palm
         base = px[INDEX_MCP]
         here = cam_to_screen(lm[INDEX_MCP].x, lm[INDEX_MCP].y, self.disp)
         if pointing and cursor is not None:
@@ -846,6 +851,7 @@ class Overlay(QtWidgets.QWidget):
         super().__init__()
         self.disp = disp
         self.pts, self.status, self.dirty = None, "", QtCore.QRect()
+        self.near = 1.0              # drawn size compared with normal distance
         flags = (QtCore.Qt.FramelessWindowHint | QtCore.Qt.WindowStaysOnTopHint
                  | QtCore.Qt.Tool | QtCore.Qt.WindowTransparentForInput)
         if OVERLAY_BYPASS_WM:
@@ -865,9 +871,11 @@ class Overlay(QtWidgets.QWidget):
         # Desktop -> window coordinates, using where the window really is.
         o = self.mapToGlobal(QtCore.QPoint(0, 0))
         self.pts = [QtCore.QPointF(x - o.x(), y - o.y()) for x, y in pts] if pts else None
+        if pts:
+            self.near = clamp(math.dist(pts[WRIST], pts[MIDDLE_MCP]) / HAND_SIZE, 0.4, 2.5)
         area = QtCore.QRect()
         if self.pts:
-            area = QtGui.QPolygonF(self.pts).boundingRect().toAlignedRect().adjusted(-14, -14, 14, 14)
+            area = QtGui.QPolygonF(self.pts).boundingRect().toAlignedRect().adjusted(-24, -24, 24, 24)
         # Repaint only what changed; repainting the full screen each frame is slow.
         self.update(area.united(self.dirty))
         self.dirty = area
@@ -882,8 +890,10 @@ class Overlay(QtWidgets.QWidget):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
         if self.pts:
+            k = self.near if HAND_DEPTH else 1.0
+            p.setOpacity(clamp(0.25 + 0.75 * k, 0.45, 1.0))      # far away = fainter
             for color, width in ((QtGui.QColor(0, 0, 0, 120), 10), (QtGui.QColor(255, 255, 255, 230), 6)):
-                p.setPen(QtGui.QPen(color, width, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+                p.setPen(QtGui.QPen(color, width * k, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
                 for a, b in BONES:
                     p.drawLine(self.pts[a], self.pts[b])
             p.setPen(QtCore.Qt.NoPen)
@@ -891,7 +901,9 @@ class Overlay(QtWidgets.QWidget):
                 tip = i in TIP_IDS
                 p.setBrush(QtGui.QColor(255, 60, 60) if i == INDEX_TIP
                            else QtGui.QColor(0, 200, 255) if tip else QtGui.QColor(255, 255, 255))
-                p.drawEllipse(pt, 8 if tip else 5, 8 if tip else 5)
+                r = (8 if tip else 5) * clamp(k, 0.5, 2.0)
+                p.drawEllipse(pt, r, r)
+            p.setOpacity(1.0)
         if OVERLAY_SHOW_STATUS and self.status:
             r = self.status_rect()
             p.setPen(QtCore.Qt.NoPen)
