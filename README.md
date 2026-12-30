@@ -1,6 +1,6 @@
 # Hand Mouse
 
-Control the mouse with one hand in front of the webcam. For Linux on **Xorg** (tested layout: Zorin OS).
+Control the mouse with one hand in front of the webcam. For Linux on **Xorg**, written for Zorin OS.
 
 ## Install
 
