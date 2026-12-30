@@ -45,6 +45,28 @@ Put your changes in `~/.config/hand-mouse/settings.json`, then quit and start ag
 All names are listed at the top of `hand_mouse.py`. `TOUCH_GAP`: raise it if taps are
 missed, lower it if it clicks too early.
 
+## Smoothness
+
+- Cursor and drawn hand glide at 120 and 60 updates a second, whatever the camera does.
+- Tracking runs at the camera's rate. The terminal prints what your webcam delivers.
+- Still shaky: lower `STEADY_CUTOFF` (0.6). Feels delayed: raise `STEADY_BETA` (20) or
+  lower `MOTION_SMOOTHING` (0.015).
+
+## Code layout
+
+| File | What is in it |
+|---|---|
+| `handmouse/config.py` | all settings |
+| `handmouse/camera.py` | webcam capture |
+| `handmouse/tracker.py` | the tracking thread that ties it together |
+| `handmouse/filters.py` | jitter removal |
+| `handmouse/landmarks.py` | hand points and geometry |
+| `handmouse/recognizer.py`, `pinch.py`, `calibration.py` | pinch recognition |
+| `handmouse/gestures.py` | gestures to mouse actions |
+| `handmouse/mouse.py` | the smooth mouse |
+| `handmouse/painter.py`, `overlay.py` | the drawn hand |
+| `handmouse/app.py`, `tray.py`, `displays.py`, `instance.py` | startup, tray, displays |
+
 ## Update
 
     git pull && ./install.sh
